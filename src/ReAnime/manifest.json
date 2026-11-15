@@ -1,13 +1,13 @@
 {
-  "id": "reanimedev",
+  "id": "reanime",
   "name": "Re:ANIME",
-  "version": "1.0.5",
-  "manifestURI": "https://raw.githubusercontent.com/mohaisreal/seanime-ext/dev/src/ReAnime/manifest.json",
+  "version": "1.1.0",
+  "manifestURI": "https://raw.githubusercontent.com/itsRevela/seanime-ext/main/src/ReAnime/manifest.json",
   "language": "typescript",
   "type": "onlinestream-provider",
-  "description": "Re:ANIME is an online streaming provider for English subs and dubs.",
-  "author": "mohaisreal",
-  "icon": "https://raw.githubusercontent.com/mohaisreal/seanime-ext/dev/src/ReAnime/favicon.ico",
+  "description": "Re:ANIME (reanime.cz) online streaming provider for English subs and dubs. Playback of Flixcloud streams needs a Seanime build whose video proxy decodes X-Seanime-Playlist-Xor-Key (itsRevela/seanime 3.8.33+).",
+  "author": "mohaisreal & itsRevela",
+  "icon": "https://raw.githubusercontent.com/itsRevela/seanime-ext/main/src/ReAnime/favicon.ico",
   "lang": "en",
-  "payloadURI": "https://raw.githubusercontent.com/mohaisreal/seanime-ext/dev/src/ReAnime/main.ts"
+  "payloadURI": "https://raw.githubusercontent.com/itsRevela/seanime-ext/main/src/ReAnime/main.ts"
 }

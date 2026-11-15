@@ -77,6 +77,18 @@ type ResolvedSource = {
     subtitles: VideoSubtitle[]
     audioType?: string
     defaultAudioTrack?: number
+    // Base64 XOR key for playlists Flixcloud serves obfuscated; see PLAYLIST_XOR_KEY_HEADER.
+    playlistKey?: string
+}
+
+type ResolvedVideoSource = {
+    source: VideoSource
+    playlistKey?: string
+}
+
+type HlsCheck = {
+    playable: boolean
+    obfuscated: boolean
 }
 
 type CachedResolvedSource = {
@@ -114,12 +126,20 @@ type ReAnimeAvailability = {
 const UNAVAILABLE_PROVIDER_MESSAGE = "This anime is not available on the provider you're using. Please use another provider."
 const UNRESOLVED_STREAM_MESSAGE = "Re:ANIME returned servers, but Flixcloud blocked the stream. Please try again or use another provider."
 
+// Flixcloud serves every HLS playlist as base64(playlist XOR key). Seanime's
+// video proxy (itsRevela fork) decodes playlists when this pseudo-header carries
+// the key, propagates it to child playlists, and never forwards it upstream.
+const PLAYLIST_XOR_KEY_HEADER = "X-Seanime-Playlist-Xor-Key"
+const FLIXCLOUD_PLAYLIST_KEY_LENGTH = 32
+
 type DecodedDataNode = {
     anime?: ReAnimeAnimeIdentity & {
         title?: ReAnimeTitle
         subbed?: number
         dubbed?: number
         episodes?: number
+        episodes_total?: number
+        last_episode?: number
         can_watch?: boolean
         can_request?: boolean
         requested?: boolean
@@ -127,9 +147,73 @@ type DecodedDataNode = {
     episodes?: ReAnimeEpisodeListResponse
 }
 
+type WasmDataSegment = {
+    offset: number
+    bytes: Uint8Array
+}
+
+type WasmModuleInfo = {
+    exports: Map<string, number>
+    importedFunctionCount: number
+    dataSegments: WasmDataSegment[]
+    bodies: Uint8Array[]
+}
+
+// Byte cursor over a WASM binary (LEB128 integers and names).
+class WasmReader {
+    bytes: Uint8Array
+    cursor: number
+
+    constructor(bytes: Uint8Array, cursor = 0) {
+        this.bytes = bytes
+        this.cursor = cursor
+    }
+
+    done(): boolean {
+        return this.cursor >= this.bytes.length
+    }
+
+    byte(): number {
+        return this.bytes[this.cursor++]
+    }
+
+    uleb(): number {
+        let result = 0
+        let shift = 0
+        while (!this.done()) {
+            const byte = this.byte()
+            result |= (byte & 0x7f) << shift
+            if ((byte & 0x80) === 0) break
+            shift += 7
+        }
+        return result >>> 0
+    }
+
+    sleb(): number {
+        let result = 0
+        let shift = 0
+        let byte = 0
+        do {
+            byte = this.byte()
+            result |= (byte & 0x7f) << shift
+            shift += 7
+        } while ((byte & 0x80) !== 0 && !this.done())
+        if (shift < 32 && (byte & 0x40) !== 0) result |= (~0 << shift)
+        return result | 0
+    }
+
+    name(): string {
+        const length = this.uleb()
+        let name = ""
+        for (let i = 0; i < length; i++) name += String.fromCharCode(this.bytes[this.cursor + i])
+        this.cursor += length
+        return name
+    }
+}
+
 class Provider {
 
-    baseUrl = "https://reanime.to"
+    baseUrl = "https://reanime.cz"
 
     private _episodeCache = new Map<string, EpisodeDetails[]>()
     private _watchCache = new Map<string, ReAnimeWatchResponse>()
@@ -212,7 +296,7 @@ class Provider {
         params.set("offset", "0")
         if (year) params.set("year", String(year))
 
-        const data = await this._json<ReAnimeSearchResponse>(`${this.baseUrl}/api/search?${params.toString()}`)
+        const data = await this._json<ReAnimeSearchResponse>(`${this.baseUrl}/api/v1/search?${params.toString()}`)
         const items = data?.results || data?.hits || []
 
         const results = items
@@ -266,11 +350,11 @@ class Provider {
     }
 
     private async _findEpisodesViaDataRoute(id: string): Promise<EpisodeDetails[]> {
-        const data = await this._json<{ nodes?: { data?: unknown[] }[] }>(
+        const data = await this._json<{ nodes?: ({ data?: unknown[] } | null)[] }>(
             `${this.baseUrl}/anime/${encodeURIComponent(id)}/__data.json`,
         )
 
-        const root = this._decodeSvelteData(data?.nodes?.[1]?.data) as DecodedDataNode | null
+        const root = this._animeDataRoot(data)
         const canonicalId = root?.anime?.anime_id || id
         this._rememberAnimeIdentity(id, root?.anime)
         this._rememberAnimeAvailability(id, root?.anime)
@@ -284,7 +368,7 @@ class Provider {
         // The Svelte data route may carry only the first page of episodes. If the
         // total is known, fill the missing numbers synthetically so Seanime can
         // still request a concrete episode number directly.
-        const total = root?.episodes?.total || root?.anime?.episodes || 0
+        const total = this._availableEpisodeCount(root)
         if (total > episodes.length) {
             const seen = new Set(episodes.map(ep => ep.number))
             for (let number = 1; number <= total; number++) {
@@ -358,10 +442,19 @@ class Provider {
         }
 
         const videoSources: VideoSource[] = []
+        let playlistKey: string | undefined
 
         for (const link of links) {
-            const source = await this._toVideoSource(link)
-            if (source) videoSources.push(source)
+            const resolved = await this._toVideoSource(link)
+            if (!resolved) continue
+            videoSources.push(resolved.source)
+            // Seanime applies one header set to every source of a server, and each
+            // Flixcloud player page has its own playlist key. A keyed source carries
+            // every quality in its master playlist, so stop at the first one.
+            if (resolved.playlistKey) {
+                playlistKey = resolved.playlistKey
+                break
+            }
         }
 
         if (videoSources.length === 0) {
@@ -370,13 +463,14 @@ class Provider {
 
         const selectedServer = links[0]?.serverName || (server === "default" ? "HD-2" : server)
         const refererOrigin = links[0]?.dataLink ? this._originOf(links[0].dataLink) : this.baseUrl
+        const headers: { [key: string]: string } = {
+            "Referer": `${refererOrigin}/`,
+            "Origin": refererOrigin,
+        }
 
         return {
             server: selectedServer,
-            headers: {
-                "Referer": `${refererOrigin}/`,
-                "Origin": refererOrigin,
-            },
+            headers: playlistKey ? { ...headers, [PLAYLIST_XOR_KEY_HEADER]: playlistKey } : headers,
             videoSources,
         }
     }
@@ -415,11 +509,11 @@ class Provider {
         const cached = this._anilistIdCache.get(animeId)
         if (cached) return cached
 
-        const data = await this._json<{ nodes?: { data?: unknown[] }[] }>(
+        const data = await this._json<{ nodes?: ({ data?: unknown[] } | null)[] }>(
             `${this.baseUrl}/anime/${encodeURIComponent(animeId)}/__data.json`,
         )
 
-        const root = this._decodeSvelteData(data?.nodes?.[1]?.data) as DecodedDataNode | null
+        const root = this._animeDataRoot(data)
         this._rememberAnimeIdentity(animeId, root?.anime)
         this._rememberAnimeAvailability(animeId, root?.anime)
 
@@ -431,11 +525,11 @@ class Provider {
         const cached = this._availabilityCache.get(animeId)
         if (cached) return cached
 
-        const data = await this._json<{ nodes?: { data?: unknown[] }[] }>(
+        const data = await this._json<{ nodes?: ({ data?: unknown[] } | null)[] }>(
             `${this.baseUrl}/anime/${encodeURIComponent(animeId)}/__data.json`,
         )
 
-        const root = this._decodeSvelteData(data?.nodes?.[1]?.data) as DecodedDataNode | null
+        const root = this._animeDataRoot(data)
         this._rememberAnimeIdentity(animeId, root?.anime)
         this._rememberAnimeAvailability(animeId, root?.anime)
 
@@ -526,7 +620,7 @@ class Provider {
         return "Unknown"
     }
 
-    private async _toVideoSource(link: ReAnimeEpisodeLink): Promise<VideoSource | null> {
+    private async _toVideoSource(link: ReAnimeEpisodeLink): Promise<ResolvedVideoSource | null> {
         if (!link.dataLink) return null
 
         const normalizedUrl = this._absoluteUrl(link.dataLink)
@@ -537,7 +631,7 @@ class Provider {
         const canCacheVideoSource = !isFlixCloud
 
         const cached = canCacheVideoSource ? this._resolvedLinkCache.get(cacheKey) : undefined
-        if (cached) return cached
+        if (cached) return { source: cached }
 
         const resolved = await this._resolveSource(normalizedUrl)
         if (isFlixCloud && !resolved) return null
@@ -557,7 +651,7 @@ class Provider {
         }
 
         if (canCacheVideoSource) this._resolvedLinkCache.set(cacheKey, source)
-        return source
+        return { source, playlistKey: resolved?.playlistKey }
     }
 
     private async _resolveSource(playerUrl: string): Promise<ResolvedSource | null> {
@@ -657,9 +751,12 @@ class Provider {
         const directUrl = await this._aesCbcDecryptToString(encryptedUrl, aesKey, cryptoData.iv)
         if (!directUrl || this._videoType(directUrl) === "unknown") return null
         const cleanDirectUrl = this._cleanUrl(directUrl)
+        const playlistKey = this._flixCloudPlaylistKey(this._base64ToBytes(cryptoData.payload))
+        let obfuscatedPlaylist = false
         if (this._videoType(cleanDirectUrl) === "m3u8") {
-            const isPlayable = await this._isPlayableHls(cleanDirectUrl, playerUrl)
-            if (!isPlayable) return null
+            const check = await this._checkHls(cleanDirectUrl, playerUrl, playlistKey)
+            if (!check.playable) return null
+            obfuscatedPlaylist = check.obfuscated
         }
 
         return {
@@ -667,10 +764,12 @@ class Provider {
             subtitles: this._extractFlixCloudSubtitles(html),
             audioType: this._extractJsStringField(html, "audio_type") || undefined,
             defaultAudioTrack: this._extractJsNumberField(html, "default_audio_track"),
+            playlistKey: obfuscatedPlaylist && playlistKey ? this._bytesToBase64(playlistKey) : undefined,
         }
     }
 
-    private async _isPlayableHls(url: string, referer: string): Promise<boolean> {
+    private async _checkHls(url: string, referer: string, playlistKey: Uint8Array | null): Promise<HlsCheck> {
+        const notPlayable: HlsCheck = { playable: false, obfuscated: false }
         try {
             const res = await fetch(url, {
                 credentials: "include",
@@ -682,12 +781,167 @@ class Provider {
                 },
             })
 
-            if (!res.ok) return false
+            if (!res.ok) return notPlayable
             const body = await res.text()
-            return body.trimStart().startsWith("#EXTM3U")
+            if (this._isPlainPlaylist(body)) return { playable: true, obfuscated: false }
+            if (!playlistKey) return notPlayable
+
+            const decoded = this._decodeObfuscatedPlaylist(body, playlistKey)
+            return decoded ? { playable: true, obfuscated: true } : notPlayable
         } catch {
-            return false
+            return notPlayable
         }
+    }
+
+    private _isPlainPlaylist(body: string): boolean {
+        const withoutBom = body.charCodeAt(0) === 0xfeff ? body.slice(1) : body
+        return withoutBom.trimStart().startsWith("#EXTM3U")
+    }
+
+    // Mirrors the playlist loader patch in Flixcloud's hls.js build:
+    // plain = base64decode(body) XOR key (repeating), as UTF-8.
+    private _decodeObfuscatedPlaylist(body: string, key: Uint8Array): string | null {
+        try {
+            const cipher = this._base64ToBytes(body.trim())
+            if (cipher.length === 0 || key.length === 0) return null
+            const plain = new Uint8Array(cipher.length)
+            for (let i = 0; i < cipher.length; i++) plain[i] = cipher[i] ^ key[i % key.length]
+            const text = this._bytesToUtf8(plain)
+            return this._isPlainPlaylist(text) ? text : null
+        } catch {
+            return null
+        }
+    }
+
+    // Flixcloud's player reads the playlist key from the WASM export `_c()`, which
+    // returns a pointer to 32 bytes it derives from the module's data segment.
+    private _flixCloudPlaylistKey(wasmBytes: Uint8Array): Uint8Array | null {
+        return this._nativeWasmPlaylistKey(wasmBytes) || this._interpretedWasmPlaylistKey(wasmBytes)
+    }
+
+    private _nativeWasmPlaylistKey(wasmBytes: Uint8Array): Uint8Array | null {
+        try {
+            const webAssembly = (globalThis as any).WebAssembly
+            if (!webAssembly?.Module || !webAssembly?.Instance) return null
+
+            const instance = new webAssembly.Instance(new webAssembly.Module(wasmBytes), {})
+            const exports = instance.exports
+            if (!exports.memory || typeof exports._c !== "function") return null
+
+            const pointer = Number(exports._c()) >>> 0
+            const key = new Uint8Array(exports.memory.buffer).slice(pointer, pointer + FLIXCLOUD_PLAYLIST_KEY_LENGTH)
+            return key.length === FLIXCLOUD_PLAYLIST_KEY_LENGTH ? key : null
+        } catch {
+            return null
+        }
+    }
+
+    private _interpretedWasmPlaylistKey(wasmBytes: Uint8Array): Uint8Array | null {
+        const module = this._wasmModuleInfo(wasmBytes)
+        const functionIndex = module.exports.get("_c")
+        if (functionIndex === undefined) return null
+
+        const body = module.bodies[functionIndex - module.importedFunctionCount]
+        if (!body) return null
+
+        const memorySize = module.dataSegments.reduce(
+            (size, segment) => Math.max(size, segment.offset + segment.bytes.length),
+            4096,
+        ) + 1024
+        const memory = new Uint8Array(memorySize)
+        for (const segment of module.dataSegments) memory.set(segment.bytes, segment.offset)
+
+        const result: { value?: number } = {}
+        if (!this._executeWasmBody(body, [], [], memory, result)) return null
+        if (result.value === undefined) return null
+
+        const pointer = result.value >>> 0
+        if (pointer + FLIXCLOUD_PLAYLIST_KEY_LENGTH > memory.length) return null
+        return memory.slice(pointer, pointer + FLIXCLOUD_PLAYLIST_KEY_LENGTH)
+    }
+
+    // Reads the export, import and data sections the playlist key needs. Only
+    // active data segments with an i32.const offset are supported, which is all
+    // Flixcloud's module uses.
+    private _wasmModuleInfo(bytes: Uint8Array): WasmModuleInfo {
+        let exports = new Map<string, number>()
+        let importedFunctionCount = 0
+        let dataSegments: WasmDataSegment[] = []
+        const reader = new WasmReader(bytes, 8)
+
+        while (!reader.done()) {
+            const sectionId = reader.byte()
+            const sectionSize = reader.uleb()
+            const sectionEnd = reader.cursor + sectionSize
+
+            if (sectionId === 2) importedFunctionCount = this._wasmImportedFunctionCount(reader, sectionEnd)
+            else if (sectionId === 7) exports = this._wasmExports(reader)
+            else if (sectionId === 11) dataSegments = this._wasmDataSegments(reader)
+
+            reader.cursor = sectionEnd
+        }
+
+        return { exports, importedFunctionCount, dataSegments, bodies: this._wasmFunctionBodies(bytes) }
+    }
+
+    private _wasmImportedFunctionCount(reader: WasmReader, sectionEnd: number): number {
+        const count = reader.uleb()
+        let functions = 0
+        for (let i = 0; i < count && reader.cursor < sectionEnd; i++) {
+            reader.name()
+            reader.name()
+            if (reader.byte() !== 0) break // only function imports are expected
+            reader.uleb()
+            functions++
+        }
+        return functions
+    }
+
+    private _wasmExports(reader: WasmReader): Map<string, number> {
+        const exports = new Map<string, number>()
+        const count = reader.uleb()
+        for (let i = 0; i < count; i++) {
+            const name = reader.name()
+            const kind = reader.byte()
+            const index = reader.uleb()
+            if (kind === 0) exports.set(name, index)
+        }
+        return exports
+    }
+
+    private _wasmDataSegments(reader: WasmReader): WasmDataSegment[] {
+        const segments: WasmDataSegment[] = []
+        const count = reader.uleb()
+        for (let i = 0; i < count; i++) {
+            if (reader.uleb() !== 0 || reader.byte() !== 0x41) break // active segment, i32.const offset
+            const offset = reader.sleb()
+            if (reader.byte() !== 0x0b) break // end of the offset expression
+            const length = reader.uleb()
+            segments.push({ offset, bytes: reader.bytes.slice(reader.cursor, reader.cursor + length) })
+            reader.cursor += length
+        }
+        return segments
+    }
+
+    private _bytesToBase64(value: Uint8Array): string {
+        try {
+            if (typeof Buffer !== "undefined") return Buffer.from(value).toString("base64")
+        } catch {
+            // Fall through to a plain encoder.
+        }
+
+        const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        let out = ""
+        for (let i = 0; i < value.length; i += 3) {
+            const a = value[i]
+            const b = i + 1 < value.length ? value[i + 1] : 0
+            const c = i + 2 < value.length ? value[i + 2] : 0
+            const triple = (a << 16) | (b << 8) | c
+            out += alphabet[(triple >> 18) & 63] + alphabet[(triple >> 12) & 63]
+            out += i + 1 < value.length ? alphabet[(triple >> 6) & 63] : "="
+            out += i + 2 < value.length ? alphabet[triple & 63] : "="
+        }
+        return out
     }
 
     private _extractFlixCloudSubtitles(html: string): VideoSubtitle[] {
@@ -944,7 +1198,13 @@ class Provider {
         return bodies
     }
 
-    private _executeWasmBody(body: Uint8Array, params: number[], globals: number[], memory: Uint8Array): boolean {
+    private _executeWasmBody(
+        body: Uint8Array,
+        params: number[],
+        globals: number[],
+        memory: Uint8Array,
+        result?: { value?: number },
+    ): boolean {
         let pc = 0
         const readUleb = (): number => {
             let result = 0
@@ -1014,7 +1274,10 @@ class Provider {
                     break
                 }
                 case 0x0b: { // end
-                    if (controlStack.length === 0) return true
+                    if (controlStack.length === 0) {
+                        if (result && stack.length > 0) result.value = stack[stack.length - 1]
+                        return true
+                    }
                     controlStack.pop()
                     break
                 }
@@ -1480,5 +1743,28 @@ class Provider {
         }
 
         return hydrate(0)
+    }
+
+    // The SvelteKit page data is split into nodes (layout, page, ...). Their
+    // order changes between site releases, so pick the node that carries `anime`.
+    private _animeDataRoot(data?: { nodes?: ({ data?: unknown[] } | null)[] } | null): DecodedDataNode | null {
+        for (const node of data?.nodes || []) {
+            const root = this._decodeSvelteData(node?.data) as DecodedDataNode | null
+            if (root && typeof root === "object" && root.anime) return root
+        }
+        return null
+    }
+
+    // Episode lists are no longer embedded in the page data; derive how many
+    // episodes are watchable from the availability counters instead.
+    private _availableEpisodeCount(root: DecodedDataNode | null): number {
+        const anime = root?.anime
+        const count = (value: unknown): number => {
+            const n = Number(value)
+            return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+        }
+        const available = Math.max(count(anime?.subbed), count(anime?.dubbed), count(anime?.last_episode))
+        if (available > 0) return available
+        return count(root?.episodes?.total) || count(anime?.episodes_total) || count(anime?.episodes)
     }
 }

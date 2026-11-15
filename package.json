@@ -1,0 +1,11 @@
+{
+  "name": "seanime-ext",
+  "private": true,
+  "description": "Seanime extensions (fork of mohaisreal/seanime-ext)",
+  "scripts": {
+    "test": "node --test tests/*.test.cjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}
