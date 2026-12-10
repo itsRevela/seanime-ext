@@ -241,6 +241,18 @@ class Provider {
         }
     }
 
+    // Seanime's fetch impersonates Chrome and marks every request as a top-level
+    // page visit (Sec-Fetch-Dest: document). Flixcloud answers its player page
+    // with 404 for that and only serves it as an embedded iframe, so each request
+    // states the context a real browser would use.
+    private _secFetchHeaders(dest: "iframe" | "empty", site: "cross-site" | "same-origin"): { [key: string]: string } {
+        return {
+            "Sec-Fetch-Dest": dest,
+            "Sec-Fetch-Mode": dest === "iframe" ? "navigate" : "cors",
+            "Sec-Fetch-Site": site,
+        }
+    }
+
     private _title(title?: ReAnimeTitle): string {
         return title?.english || title?.user_preferred || title?.romaji || title?.native || "Unknown"
     }
@@ -665,7 +677,10 @@ class Provider {
         try {
             const res = await fetch(playerUrl, {
                 credentials: "include",
-                headers: this._headers("text/html,application/json,*/*"),
+                headers: {
+                    ...this._headers("text/html,application/json,*/*"),
+                    ...this._secFetchHeaders("iframe", "cross-site"),
+                },
             })
 
             if (!res.ok) return null
@@ -715,6 +730,7 @@ class Provider {
                 "Accept": "application/json,*/*",
                 "Origin": this._originOf(playerUrl),
                 "Referer": playerUrl,
+                ...this._secFetchHeaders("empty", "same-origin"),
             },
         })
 
@@ -778,6 +794,7 @@ class Provider {
                     "Origin": this._originOf(referer),
                     "Referer": referer,
                     "User-Agent": "Mozilla/5.0",
+                    ...this._secFetchHeaders("empty", "cross-site"),
                 },
             })
 

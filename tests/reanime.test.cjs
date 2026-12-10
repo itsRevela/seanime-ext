@@ -129,6 +129,27 @@ test("HLS check reports obfuscated playlists as playable only with the key", asy
     assert.deepEqual({ ...plain }, { playable: true, obfuscated: false })
 })
 
+test("Flixcloud requests declare their real browser context instead of a page visit", async () => {
+    const seen = []
+    const p = provider(async (url, options) => {
+        seen.push({ url, headers: options?.headers || {} })
+        return { ok: false, status: 404, text: async () => "" }
+    })
+
+    await p._resolveSource("https://flixcloud.cc/e/abc?v=2")
+    await p._checkHls("https://fetch.example/master.m3u8", "https://flixcloud.cc/e/abc?v=2", null)
+
+    const player = seen.find(r => r.url.startsWith("https://flixcloud.cc/e/"))
+    assert.equal(player.headers["Sec-Fetch-Dest"], "iframe")
+    assert.equal(player.headers["Sec-Fetch-Mode"], "navigate")
+    assert.equal(player.headers["Sec-Fetch-Site"], "cross-site")
+    assert.equal(player.headers.Referer, `${baseUrl}/`)
+
+    const playlist = seen.find(r => r.url.endsWith("master.m3u8"))
+    assert.equal(playlist.headers["Sec-Fetch-Dest"], "empty")
+    assert.equal(playlist.headers["Sec-Fetch-Mode"], "cors")
+})
+
 test("server headers carry the playlist key and stop at the first keyed source", async () => {
     const p = provider()
     p._getAvailability = async () => ({ hasContent: true, subbed: 12, dubbed: 0 })
